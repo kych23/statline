@@ -11,8 +11,10 @@ from statline.server.data import ServerData
 from statline.server.league import (
     ATTRIBUTION,
     LIVE_STATUS_NOTE,
+    MATCHUP_NOTE,
     WAIVER_NOTE,
     free_agents,
+    league_matchups,
     my_league,
 )
 from statline.yahoo.client import TTLCache, YahooClient
@@ -31,6 +33,8 @@ def fixture_response(path: str, settings: str = "settings_full.json") -> httpx2.
         name = "standings.json"
     elif path.endswith("/teams"):
         name = "teams.json"
+    elif "/scoreboard" in path:
+        name = "scoreboard.json"
     elif path.endswith("/roster"):
         name = "roster.json"
     else:
@@ -287,3 +291,96 @@ async def test_yahoo_errors_are_mapped(
         assert {k: out[k] for k in expected} == expected
         if expected["error"] == "yahoo_reauthorize":
             assert "Reconnect" in out["how"]
+
+
+def scoreboards(calls: list[str]) -> list[str]:
+    return [c for c in calls if "/scoreboard" in c]
+
+
+@pytest.mark.anyio
+async def test_matchups_default_to_current_week() -> None:
+    client, calls = make_client()
+    out = await league_matchups(client, KEY)
+    assert scoreboards(calls) == [f"league/{KEY}/scoreboard;week=10"]
+    assert out["league_key"] == KEY and out["current_week"] == 10
+    assert out["season_weeks"] == {"start": 1, "end": 17, "playoff_start": 15}
+    assert out["my_team"] == {"team_key": f"{KEY}.t.1", "name": "Kyle Island"}
+    assert out["analyst_notes"] == [MATCHUP_NOTE]
+    assert out["attribution"] == ATTRIBUTION
+    assert "as_of" not in out
+
+
+@pytest.mark.anyio
+async def test_matchups_explicit_week_flags_mine_and_tie() -> None:
+    client, calls = make_client()
+    out = await league_matchups(client, KEY, 3)
+    assert scoreboards(calls) == [f"league/{KEY}/scoreboard;week=3"]
+    mine, tied = out["matchups"]
+    assert mine["is_mine"] is True and tied["is_mine"] is False
+    assert mine["winner_team_key"] == f"{KEY}.t.1" and mine["status"] == "postevent"
+    assert mine["teams"][0] == {
+        "team_key": f"{KEY}.t.1",
+        "name": "Kyle Island",
+        "points": 112.4,
+        "projected_points": 105.2,
+    }
+    assert tied["is_tied"] is True and tied["winner_team_key"] is None
+
+
+@pytest.mark.anyio
+async def test_matchups_all_requests_every_week_in_order() -> None:
+    client, calls = make_client()
+    out = await league_matchups(client, KEY, "all")
+    assert scoreboards(calls) == [f"league/{KEY}/scoreboard;week={w}" for w in range(1, 18)]
+    assert len(out["matchups"]) == 34
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("week", [0, 26, "foo", True, -1])
+async def test_matchups_invalid_week_makes_no_http_call(week: Any) -> None:
+    client, calls = make_client()
+    assert (await league_matchups(client, KEY, week))["error"] == "bad_request"
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_matchups_bad_league_key_makes_no_http_call() -> None:
+    client, calls = make_client()
+    assert (await league_matchups(client, "../x"))["error"] == "bad_request"
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_matchups_week_outside_season_makes_no_scoreboard_call() -> None:
+    client, calls = make_client()
+    out = await league_matchups(client, KEY, 18)
+    assert out["error"] == "bad_request"
+    assert scoreboards(calls) == []
+
+
+@pytest.mark.anyio
+async def test_matchups_without_current_week_needs_a_week() -> None:
+    def no_weeks(path: str) -> httpx2.Response | None:
+        if path.endswith("/settings"):
+            return httpx2.Response(200, json={"fantasy_content": {"league": [{}]}})
+        return None
+
+    client, calls = make_client(no_weeks)
+    assert (await league_matchups(client, KEY))["error"] == "bad_request"
+    assert (await league_matchups(client, KEY, "all"))["error"] == "bad_request"
+    assert scoreboards(calls) == []
+    assert (await league_matchups(client, KEY, 4))["matchups"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (httpx2.Response(401), "yahoo_reauthorize"),
+        (httpx2.Response(999), "yahoo_throttled"),
+        (httpx2.Response(200, text="<html>maintenance</html>"), "yahoo_unavailable"),
+    ],
+)
+async def test_matchups_yahoo_errors_are_mapped(response: httpx2.Response, error: str) -> None:
+    client, _ = make_client(lambda path: response)
+    assert (await league_matchups(client, KEY))["error"] == error

@@ -101,7 +101,7 @@ def parse_leagues(payload: Any) -> list[dict]:
 
 
 def parse_settings(payload: Any) -> dict:
-    """Roster slots, current week and a PPR label from the reception stat modifier (stat_id 11)."""
+    """Roster slots, season weeks and a PPR label from the reception stat modifier (stat_id 11)."""
     slots: dict[str, int] = {}
     for rp in iter_nodes(payload, "roster_position"):
         if pos := rp.get("position"):
@@ -111,19 +111,23 @@ def parse_settings(payload: Any) -> dict:
         if str(stat.get("stat_id")) == RECEPTION_STAT_ID:
             reception = _float(stat.get("value")) or 0.0
     ppr = {1.0: "full", 0.5: "half", 0.0: "none"}.get(reception, f"{reception:g}")
-    current_week = next(
-        (
-            w
-            for lg in iter_nodes(payload, "league")
-            if (w := _int(lg.get("current_week"))) is not None
-        ),
-        None,
-    )
+    weeks = {
+        key: next(
+            (
+                w
+                for kind in ("league", "settings")
+                for node in iter_nodes(payload, kind)
+                if (w := _int(node.get(key))) is not None
+            ),
+            None,
+        )
+        for key in ("current_week", "start_week", "end_week", "playoff_start_week")
+    }
     return {
         "roster_slots": slots,
         "ppr": ppr,
         "reception_points": reception,
-        "current_week": current_week,
+        **weeks,
     }
 
 
@@ -146,6 +150,43 @@ def parse_standings(payload: Any) -> list[dict]:
             }
         )
     return sorted(teams, key=lambda t: (t["rank"] is None, t["rank"] or 0))
+
+
+def _flag(value: Any) -> bool:
+    return value in ("1", 1, True)
+
+
+def parse_scoreboard(payload: Any) -> list[dict]:
+    """Matchups from league/{key}/scoreboard, each with its teams' weekly points."""
+    matchups = []
+    for m in iter_nodes(payload, "matchup"):
+        teams = []
+        for team in iter_nodes(m, "team"):
+            if "team_key" not in team:
+                continue
+            teams.append(
+                {
+                    "team_key": str(team["team_key"]),
+                    "name": team.get("name"),
+                    "points": _float(_merge(team.get("team_points")).get("total")),
+                    "projected_points": _float(
+                        _merge(team.get("team_projected_points")).get("total")
+                    ),
+                }
+            )
+        winner = m.get("winner_team_key")
+        matchups.append(
+            {
+                "week": _int(m.get("week")),
+                "status": m.get("status") or None,
+                "is_playoffs": _flag(m.get("is_playoffs")),
+                "is_consolation": _flag(m.get("is_consolation")),
+                "is_tied": _flag(m.get("is_tied")),
+                "winner_team_key": str(winner) if winner else None,
+                "teams": teams,
+            }
+        )
+    return matchups
 
 
 def parse_my_team(payload: Any) -> dict | None:
