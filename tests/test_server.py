@@ -13,11 +13,13 @@ from statline.server.data import ServerData
 from statline.server.limits import HeavyToolGate
 from statline.server.resolve import resolve
 from statline.server.tools import (
+    WEEKLY_NOTE,
     WEEKLY_STATUS_NOTE,
     analyst_notes,
     get_player,
     mock_draft,
     rankings,
+    weekly_fields,
 )
 
 
@@ -64,8 +66,8 @@ def test_get_player_compares_and_ranks(data: ServerData) -> None:
     assert out["players"][1]["position_rank"] == 1
     assert out["players"][1]["projection"] == {"p10": 14.0, "p50": 18.0, "p90": 22.0}
     assert out["comparison"] == [
-        {"name": "Jahmyr Gibbs", "p50": 18.0, "delta_p50": 0.0},
-        {"name": "Bijan Robinson", "p50": 17.5, "delta_p50": -0.5},
+        {"name": "Jahmyr Gibbs", "p50": 18.0, "delta_p50": 0.0, "weekly_p50": None},
+        {"name": "Bijan Robinson", "p50": 17.5, "delta_p50": -0.5, "weekly_p50": None},
     ]
     assert out["as_of"] == {"season": 2026, "week": 9, "data_date": "2026-11-01"}
 
@@ -291,3 +293,63 @@ def test_projections_without_status_columns_load_and_return_nulls(
     player = get_player(old, ["Josh Allen"])["players"][0]
     assert (player["availability"], player["injury"]) == (None, None)
     assert rankings(old)["rankings"][0]["availability"] is None
+
+
+def test_weekly_fields_home_away_bye(weekly_data: ServerData) -> None:
+    table = weekly_data.projections.set_index("name")
+    assert weekly_fields(table.loc["Josh Allen"]) == {
+        "week": 10,
+        "matchup": "vs NO",
+        "p10": 12.0,
+        "p50": 21.3,
+        "p90": 30.0,
+    }
+    away = weekly_fields(table.loc["Lamar Jackson"])
+    assert away is not None and away["matchup"] == "at NO"
+    assert weekly_fields(table.loc["Jahmyr Gibbs"]) == {"week": 10, "bye": True}
+
+
+def test_weekly_fields_absent(data: ServerData, weekly_data: ServerData) -> None:
+    assert weekly_fields(None) is None
+    assert weekly_fields(data.projections.iloc[0]) is None
+    over = weekly_data.projections.assign(next_week=pd.array([None] * 12, dtype="Int64"))
+    assert weekly_fields(over.iloc[0]) is None
+
+
+def test_get_player_serves_weekly(weekly_data: ServerData) -> None:
+    out = get_player(weekly_data, ["Josh Allen", "Jahmyr Gibbs"])
+    allen, gibbs = out["players"]
+    assert allen["weekly"]["p50"] == 21.3 and gibbs["weekly"] == {"week": 10, "bye": True}
+    assert [c["name"] for c in out["comparison"]] == ["Josh Allen", "Jahmyr Gibbs"]
+    assert [c["weekly_p50"] for c in out["comparison"]] == [21.3, None]
+    assert WEEKLY_NOTE in out["analyst_notes"]
+    json.dumps(out)
+
+
+def test_get_player_without_weekly_columns_omits_the_note(data: ServerData) -> None:
+    out = get_player(data, ["Josh Allen"])
+    assert out["players"][0]["weekly"] is None
+    assert WEEKLY_NOTE not in out["analyst_notes"]
+
+
+def test_rankings_ignore_weekly_columns(data: ServerData, weekly_data: ServerData) -> None:
+    assert rankings(weekly_data) == rankings(data)
+
+
+def test_load_serves_files_with_and_without_weekly_columns(
+    tmp_path: Path,
+    league_path: Path,
+    make_projections: Callable[[], pd.DataFrame],
+    weekly_data: ServerData,
+) -> None:
+    path = tmp_path / "projections.parquet"
+    make_projections().to_parquet(path, index=False)
+    old = get_player(ServerData.load(path, league_path), ["Josh Allen"])
+    assert old["players"][0]["weekly"] is None
+
+    weekly_data.projections.drop(columns="vor").to_parquet(path, index=False)
+    loaded = ServerData.load(path, league_path)
+    names = ["Josh Allen", "Lamar Jackson", "Jahmyr Gibbs"]
+    out = get_player(loaded, names)
+    assert out == get_player(weekly_data, names)
+    json.dumps(out)

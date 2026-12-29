@@ -5,6 +5,7 @@ import secrets
 from typing import Annotated, Any, Literal
 
 import anyio.to_thread
+import pandas as pd
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_access_token
 from pydantic import Field
@@ -26,6 +27,14 @@ WEEKLY_STATUS_NOTE = (
     "game-day news; check before recommending a player and name a pivot for Questionable "
     "or Doubtful players."
 )
+WEEKLY_NOTE = (
+    "weekly is the projection for that one week, assuming he plays: weekly p10 and p90 are a "
+    "realistic floor and ceiling, and about 8 in 10 scores land between them. Use weekly for "
+    "start/sit, and projection for trades and waivers. Weekly p50 gaps under 3 points are close "
+    "calls: the higher player wins only 52-60% of the time. Do not credit a weekly number to "
+    "the matchup, which barely moves it, and do not add up p50s to estimate a team total, which "
+    "would run low. weekly is null when unavailable."
+)
 STARTER_SLOTS = ("QB", "RB", "WR", "TE", "FLEX")
 MAX_TOP_N = 50
 MAX_SEED = 2**31 - 1
@@ -42,10 +51,10 @@ def analyst_notes(league: League) -> list[str]:
     show it the server instructions."""
     low, high = TYPICAL_ERROR_PPG
     return [
-        "p10-p90 is an 80% range for the player's rest-of-season AVERAGE PPR points per game, "
-        "not a weekly floor or ceiling. Never call p10 a worst case or floor, or p90 a ceiling "
-        "or boom week; single games swing far more.",
-        f"p50 gaps under {CLOSE_CALL_PPG} points per game are within typical projection error "
+        "projection p10-p90 is an 80% range for the player's rest-of-season AVERAGE PPR points "
+        "per game, not a weekly floor or ceiling. Never call p10 a worst case or floor, or p90 a "
+        "ceiling or boom week; single games swing far more.",
+        f"projection p50 gaps under {CLOSE_CALL_PPG} points per game are within typical error "
         f"({low}-{high}): call them a close call and break the tie on role, health, bye or "
         "schedule, not the decimal.",
         f"vor assumes a {league.teams}-team league starting {_starters_text(league)}; "
@@ -64,6 +73,20 @@ def status_fields(row: Any) -> dict[str, str | None]:
     return {
         key: value if isinstance(value := row.get(key), str) else None
         for key in ("availability", "injury")
+    }
+
+
+def weekly_fields(row: Any) -> dict[str, Any] | None:
+    """The coming week for a projections row; None when the file has no weekly numbers."""
+    if row is None or pd.isna(week := row.get("next_week")):
+        return None
+    if row["next_bye"]:
+        return {"week": int(week), "bye": True}
+    side = "vs" if row["next_home"] else "at"
+    return {
+        "week": int(week),
+        "matchup": f"{side} {row['next_opponent']}",
+        **{q: round(float(row[f"next_{q}"]), 1) for q in ("p10", "p50", "p90")},
     }
 
 
@@ -91,6 +114,7 @@ def get_player(data: ServerData, names: list[str]) -> dict[str, Any]:
                     "team": row["team"],
                     **status_fields(row),
                     "projection": {k: round(float(row[k]), 1) for k in ("p10", "p50", "p90")},
+                    "weekly": weekly_fields(row),
                     "vor": round(float(row["vor"]), 1),
                     "position_rank": int(position_rank[res.player_index]),
                 }
@@ -116,6 +140,8 @@ def get_player(data: ServerData, names: list[str]) -> dict[str, Any]:
         "status_as_of_week": data.status_as_of,
         "analyst_notes": [*analyst_notes(data.league), WEEKLY_STATUS_NOTE],
     }
+    if any(p["weekly"] for p in players):
+        result["analyst_notes"].append(WEEKLY_NOTE)
     if len(players) >= 2:
         ordered = sorted(players, key=lambda p: p["projection"]["p50"], reverse=True)
         best = ordered[0]["projection"]["p50"]
@@ -124,6 +150,7 @@ def get_player(data: ServerData, names: list[str]) -> dict[str, Any]:
                 "name": p["name"],
                 "p50": p["projection"]["p50"],
                 "delta_p50": round(p["projection"]["p50"] - best, 1),
+                "weekly_p50": (p["weekly"] or {}).get("p50"),
             }
             for p in ordered
         ]
@@ -224,13 +251,15 @@ def register(server: FastMCP, data: ServerData, gate: HeavyToolGate) -> None:
             Field(description="1-8 player names; suffixes, last names and typos are tolerated"),
         ],
     ) -> dict[str, Any]:
-        """Projected rest-of-season average PPR points per game for named players: p50 is the
-        median, p10-p90 an 80% range for that season-long average (not single-week scores),
-        plus value over replacement and position rank, and availability (roster status) and
-        injury report. Availability/injury come from nflverse as of the projection build
-        (refreshed weekly, may lag game-day news; league tools carry Yahoo's live status).
-        Two or more players also get a comparison against the best one. Follow the
-        analyst_notes in the response when answering."""
+        """Projected rest-of-season average PPR points per game for named players
+        (`projection`): p50 is the median, p10-p90 an 80% range for that season-long average
+        (`projection` numbers are not single-week scores). Each player also carries `weekly`,
+        the coming week's projection with a real p10/p90 floor and ceiling, opponent and bye
+        (null if unavailable); use it for start/sit. Also value over replacement and position
+        rank, and availability (roster status) and injury report. Availability/injury come from
+        nflverse as of the projection build (refreshed weekly, may lag game-day news; league
+        tools carry Yahoo's live status). Two or more players also get a comparison against the
+        best one. Follow the analyst_notes in the response when answering."""
         return get_player(data, names)
 
     @server.tool(name="rankings", title="Player rankings", annotations=read_only)

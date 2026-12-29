@@ -14,7 +14,14 @@ from pydantic import Field
 from statline.data.adp import name_key
 from statline.server import auth
 from statline.server.data import ServerData
-from statline.server.tools import Position, analyst_notes, as_of, bad_request
+from statline.server.tools import (
+    WEEKLY_NOTE,
+    Position,
+    analyst_notes,
+    as_of,
+    bad_request,
+    weekly_fields,
+)
 from statline.yahoo.client import (
     TTLCache,
     YahooAuthError,
@@ -90,6 +97,14 @@ def _projection_fields(row: Any | None) -> dict[str, Any]:
     }
 
 
+def _current_weekly(row: Any | None, current_week: int | None) -> dict[str, Any] | None:
+    weekly = weekly_fields(row)
+    # Yahoo advances the week before Statline refreshes; last week's numbers are not current.
+    if weekly is None or current_week not in (None, weekly["week"]):
+        return None
+    return weekly
+
+
 def _scoring(settings: dict[str, Any]) -> dict[str, Any]:
     scoring = {"ppr": settings["ppr"], "reception_points": settings["reception_points"]}
     return {
@@ -156,9 +171,13 @@ async def _my_league(
                     "ir_eligible": p["ir_eligible"],
                     "selected_position": p["selected_position"],
                     **_projection_fields(row),
+                    "weekly": _current_weekly(row, settings["current_week"]),
                 }
             )
     ir_used = sum(1 for p in roster if p["selected_position"] == "IR")
+    notes = [*analyst_notes(data.league), LIVE_STATUS_NOTE]
+    if any(p["weekly"] for p in roster):
+        notes.append(WEEKLY_NOTE)
     return {
         "league_key": key,
         **_scoring(settings),
@@ -169,7 +188,7 @@ async def _my_league(
         "my_team": team,
         "roster": roster,
         "as_of": as_of(data),
-        "analyst_notes": [*analyst_notes(data.league), LIVE_STATUS_NOTE],
+        "analyst_notes": notes,
         "attribution": ATTRIBUTION,
     }
 
@@ -322,8 +341,11 @@ def register_league(
     ) -> dict[str, Any]:
         """Call first for any question about the user's own team (start/sit, waivers, trades).
         Your Yahoo fantasy league: scoring, standings and your roster. Each rostered player
-        carries a projection (p10/p50/p90: rest-of-season average PPR points per game, not
-        weekly scores) and vor (value over replacement, same unit); null if unprojected.
+        carries a `projection` (p10/p50/p90: rest-of-season average PPR points per game;
+        `projection` numbers are not weekly scores) and vor (value over replacement, same
+        unit); null if unprojected. Each player also carries `weekly`, the coming week's
+        projection with a real p10/p90 floor and ceiling, opponent and bye; use it for
+        start/sit. It is null if unavailable or not yet refreshed for current_week.
         bye_week vs current_week tells whether a player is on bye; ir_eligible is Yahoo's own
         IR eligibility for this league; ir_slots counts IR spots total and used. Follow the
         analyst_notes in the response when answering."""
