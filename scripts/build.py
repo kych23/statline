@@ -25,7 +25,7 @@ from statline.data.nflverse import (
     load_weekly,
 )
 from statline.features.build import attach_snap_share, build_features
-from statline.model.evaluate import BASELINES, backtest, relevant, report
+from statline.model.evaluate import BASELINES, ROS_MAX_WEEK, backtest, relevant, report
 from statline.model.project import project
 from statline.model.schema import projection_problems
 from statline.model.status import attach_status
@@ -40,7 +40,9 @@ STATUS_RETRY_S = 5
 DEFAULT_LEAGUE = Path("config/league.yaml")  # the server's default, see scripts/serve.py
 
 
-def feature_table(last_season: int, refresh_last: bool) -> pd.DataFrame:
+def feature_table(
+    last_season: int, refresh_last: bool, max_week: int = ROS_MAX_WEEK
+) -> pd.DataFrame:
     """Past seasons come from cache; the last one is re-downloaded when it is in progress."""
     past = range(FIRST_SEASON, last_season)
     frames = []
@@ -48,7 +50,8 @@ def feature_table(last_season: int, refresh_last: bool) -> pd.DataFrame:
         frames.append(pd.concat([load(past), load([last_season], refresh=refresh_last)]))
     weekly, snaps, rosters = frames
     games = attach_snap_share(weekly, snaps, rosters)
-    return build_features(games, rosters, seasons=range(FIRST_SEASON + 1, last_season + 1))
+    seasons = range(FIRST_SEASON + 1, last_season + 1)
+    return build_features(games, rosters, seasons=seasons, max_week=max_week)
 
 
 def run_backtest() -> None:
@@ -82,7 +85,7 @@ def _with_retries(name: str, load: Callable[[], pd.DataFrame]) -> pd.DataFrame:
 
 
 def run_projections(season: int, as_of_week: int, output: Path) -> None:
-    table = feature_table(season, refresh_last=True)
+    table = feature_table(season, refresh_last=True, max_week=max(ROS_MAX_WEEK, as_of_week))
     projections = project(table, season, as_of_week)
     roster_status, injuries = status_tables(season)
     projections = attach_status(projections, roster_status, injuries)
