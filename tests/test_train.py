@@ -1,9 +1,12 @@
 import numpy as np
 import pandas as pd
 
+from statline.features.build import TARGET_COLUMNS
 from statline.model.train import (
     CAL_SEASONS,
     FEATURES,
+    WEEKLY_FEATURES_VEGAS,
+    WEEKLY_PARAMS,
     calibration_offsets,
     quantile_gbm,
     rearrange,
@@ -18,8 +21,9 @@ def test_rearrange_orders_crossed_quantiles() -> None:
 
 
 def test_identifiers_and_targets_are_not_features() -> None:
-    leaky = {"player_id", "name", "team", "season", "ros_ppg", "ros_games"}
+    leaky = {"player_id", "name", "team", "season", "next_week", *TARGET_COLUMNS}
     assert not leaky & set(FEATURES)
+    assert not leaky & set(WEEKLY_FEATURES_VEGAS)
 
 
 def test_model_learns_a_known_signal_and_returns_ordered_quantiles() -> None:
@@ -42,6 +46,23 @@ def test_model_learns_a_known_signal_and_returns_ordered_quantiles() -> None:
         ).mean()
         < 0.9
     )
+
+
+def test_model_fits_the_weekly_target_and_features() -> None:
+    rng = np.random.default_rng(3)
+    n = 3000
+    table = pd.DataFrame({c: rng.uniform(0, 1, n) for c in WEEKLY_FEATURES_VEGAS})
+    table["position"] = rng.choice(["QB", "RB", "WR", "TE"], n)
+    table["season"] = rng.choice([2018, 2019, 2020, 2021], n)
+    table["next_implied_total"] = rng.uniform(14, 30, n)
+    table["next_ppr"] = table["next_implied_total"] + rng.normal(0, 2, n)
+
+    predict = quantile_gbm(
+        table, target="next_ppr", features=WEEKLY_FEATURES_VEGAS, params=WEEKLY_PARAMS
+    )
+    pred = predict(table.head(500))
+    assert (pred["p10"] <= pred["p50"]).all() and (pred["p50"] <= pred["p90"]).all()
+    assert np.corrcoef(pred["p50"], table["next_implied_total"].head(500))[0, 1] > 0.9
 
 
 def test_calibration_offsets_widen_narrow_intervals_and_fall_back_for_small_positions() -> None:

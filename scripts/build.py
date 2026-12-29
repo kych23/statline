@@ -5,12 +5,14 @@ uv run python scripts/build.py --season 2026 --as-of-week latest
 uv run python scripts/build.py --season 2026 --print-week
 uv run python scripts/build.py --check data/projections.parquet --expect-week 9
 uv run python scripts/build.py --backtest
+uv run python scripts/build.py --backtest-weekly
 """
 
 import argparse
 import sys
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -21,26 +23,48 @@ from statline.data.nflverse import (
     load_roster_status,
     load_rosters,
     load_schedule,
+    load_schedules,
     load_snaps,
     load_weekly,
 )
 from statline.features.build import attach_snap_share, build_features
-from statline.model.evaluate import BASELINES, backtest, relevant, report
-from statline.model.project import project
+from statline.model.evaluate import (
+    BASELINES,
+    ROS_MAX_WEEK,
+    WEEKLY_BUCKETS,
+    WEEKLY_TARGET,
+    Predictor,
+    backtest,
+    blend,
+    last_three,
+    position_mae,
+    relevant,
+    report,
+    trainable,
+)
+from statline.model.project import project, project_next_week
 from statline.model.schema import projection_problems
 from statline.model.status import attach_status
-from statline.model.train import quantile_gbm
+from statline.model.train import (
+    WEEKLY_FEATURES,
+    WEEKLY_FEATURES_VEGAS,
+    WEEKLY_PARAMS,
+    quantile_gbm,
+)
 from statline.server.data import ServerData
 
 FIRST_SEASON = 2015  # earliest data; features start a season later (they need a prior year)
 BACKTEST_SEASONS = range(2022, 2026)
+WEEKLY_MAX_WEEK = 17
 DEFAULT_OUTPUT = Path("data/projections.parquet")
 STATUS_ATTEMPTS = 3
 STATUS_RETRY_S = 5
 DEFAULT_LEAGUE = Path("config/league.yaml")  # the server's default, see scripts/serve.py
 
 
-def feature_table(last_season: int, refresh_last: bool) -> pd.DataFrame:
+def feature_table(
+    last_season: int, refresh_last: bool, max_week: int = ROS_MAX_WEEK
+) -> pd.DataFrame:
     """Past seasons come from cache; the last one is re-downloaded when it is in progress."""
     past = range(FIRST_SEASON, last_season)
     frames = []
@@ -48,7 +72,11 @@ def feature_table(last_season: int, refresh_last: bool) -> pd.DataFrame:
         frames.append(pd.concat([load(past), load([last_season], refresh=refresh_last)]))
     weekly, snaps, rosters = frames
     games = attach_snap_share(weekly, snaps, rosters)
-    return build_features(games, rosters, seasons=range(FIRST_SEASON + 1, last_season + 1))
+    seasons = range(FIRST_SEASON + 1, last_season + 1)
+    schedule = pd.concat(
+        [load_schedules(seasons[:-1]), load_schedules([last_season], refresh=refresh_last)]
+    )
+    return build_features(games, rosters, schedule, seasons=seasons, max_week=max_week)
 
 
 def run_backtest() -> None:
@@ -58,6 +86,32 @@ def run_backtest() -> None:
     print(report(preds).to_markdown())
     print(f"\nAlready-relevant players ({len(relevant(preds)) // (len(BASELINES) + 1)} rows)\n")
     print(report(relevant(preds)).to_markdown())
+
+
+def run_weekly_backtest() -> None:
+    table = feature_table(max(BACKTEST_SEASONS), refresh_last=False, max_week=WEEKLY_MAX_WEEK)
+
+    def ros_gbm(train: pd.DataFrame) -> Predictor:
+        """The live ROS model as it would be, trained on the seasons `train` covers."""
+        past = (table["season"] <= train["season"].max()) & (table["as_of_week"] <= ROS_MAX_WEEK)
+        return quantile_gbm(trainable(table[past]))
+
+    weekly_gbm = partial(quantile_gbm, target=WEEKLY_TARGET, params=WEEKLY_PARAMS)
+    methods = {
+        "ros gbm p50": ros_gbm,
+        "blend": partial(blend, target=WEEKLY_TARGET),
+        "last 3": last_three,
+        "weekly gbm": partial(weekly_gbm, features=WEEKLY_FEATURES),
+        "weekly gbm + vegas": partial(weekly_gbm, features=WEEKLY_FEATURES_VEGAS),
+    }
+    preds = backtest(table, methods, BACKTEST_SEASONS, target=WEEKLY_TARGET)
+    print("Next-week PPR, test seasons 2022-2025.")
+    print("ros gbm p10/p90 are rest-of-season intervals, not weekly ones.")
+    for title, rows in (("All players", preds), ("Already-relevant players", relevant(preds))):
+        print(f"\n{title} ({len(rows) // len(methods)} rows)\n")
+        print(report(rows, WEEKLY_TARGET, WEEKLY_BUCKETS).to_markdown())
+        print(f"\n{title}: MAE by position\n")
+        print(position_mae(rows, WEEKLY_TARGET).to_markdown())
 
 
 def status_tables(season: int) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -82,8 +136,10 @@ def _with_retries(name: str, load: Callable[[], pd.DataFrame]) -> pd.DataFrame:
 
 
 def run_projections(season: int, as_of_week: int, output: Path) -> None:
-    table = feature_table(season, refresh_last=True)
+    table = feature_table(season, refresh_last=True, max_week=max(WEEKLY_MAX_WEEK, as_of_week))
     projections = project(table, season, as_of_week)
+    weekly = project_next_week(table, season, as_of_week)
+    projections = projections.merge(weekly, on="player_id", how="left", validate="one_to_one")
     roster_status, injuries = status_tables(season)
     projections = attach_status(projections, roster_status, injuries)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +174,9 @@ def main() -> None:
         description="Build live projections, or print the backtest table."
     )
     parser.add_argument("--backtest", action="store_true", help="print the backtest table")
+    parser.add_argument(
+        "--backtest-weekly", action="store_true", help="print the next-week backtest tables"
+    )
     parser.add_argument("--season", type=int, help="season to project")
     parser.add_argument(
         "--as-of-week", help="regular-season weeks completed: an integer or `latest`"
@@ -131,6 +190,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.backtest:
         run_backtest()
+    elif args.backtest_weekly:
+        run_weekly_backtest()
     elif args.check is not None:
         if args.expect_week is None:
             parser.error("--check needs --expect-week")
@@ -146,7 +207,8 @@ def main() -> None:
         run_projections(args.season, week, args.output)
     else:
         parser.error(
-            "pass --backtest, --check, --season with --print-week, or --season with --as-of-week"
+            "pass --backtest, --backtest-weekly, --check, --season with --print-week, "
+            "or --season with --as-of-week"
         )
 
 

@@ -3,10 +3,15 @@ import pandas as pd
 import pytest
 
 from statline.model.evaluate import (
+    backtest,
     blend_prediction,
     coverage,
+    last_three,
     mae,
     pinball_loss,
+    position_mae,
+    report,
+    trainable,
     walk_forward,
 )
 
@@ -26,6 +31,33 @@ def test_walk_forward_never_trains_on_the_test_season_or_later() -> None:
         assert (train["season"] < season).all()
         assert (test["season"] == season).all()
         assert (test["ros_games"] >= 2).all()
+
+
+def test_weekly_target_skips_byes_and_missed_games() -> None:
+    table = pd.DataFrame(
+        {"next_ppr": [5.0, np.nan, 7.0], "next_bye": [False, False, True], "ros_games": [0, 9, 9]}
+    )
+    assert trainable(table, "next_ppr").index.tolist() == [0]
+
+
+def test_weekly_backtest_scores_the_next_week_target() -> None:
+    table = pd.DataFrame(
+        {
+            "season": [2020, 2021, 2021],
+            "as_of_week": [1, 2, 13],
+            "position": ["WR", "WR", "QB"],
+            "prev_ppg": [1.0, 1.0, 1.0],
+            "std_ppg": [1.0, 1.0, 1.0],
+            "l3_ppg": [np.nan, 10.0, np.nan],  # falls back to season to date
+            "games_so_far": [1, 1, 1],
+            "next_ppr": [3.0, 14.0, 6.0],
+            "next_bye": [False, False, False],
+        }
+    )
+    preds = backtest(table, {"last 3": last_three}, [2021], target="next_ppr")
+    out = report(preds, "next_ppr", {"early": (0, 5), "late": (6, 17)})
+    assert out[["MAE early", "MAE late", "MAE all"]].to_numpy().tolist() == [[4.0, 5.0, 4.5]]
+    assert position_mae(preds, "next_ppr").loc["last 3"].to_dict() == {"QB": 5.0, "WR": 4.0}
 
 
 def test_blend_moves_from_prior_to_season_to_date() -> None:
