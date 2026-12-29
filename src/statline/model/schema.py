@@ -19,7 +19,20 @@ OUTPUT_COLUMNS = [
 # them as null. Display only; they must never feed model features.
 STATUS_COLUMNS = ["availability", "injury", "status_as_of"]
 
+# Optional like STATUS_COLUMNS: older files lack them.
+NEXT_WEEK_COLUMNS = [
+    "next_week",
+    "next_opponent",
+    "next_home",
+    "next_bye",
+    "next_p10",
+    "next_p50",
+    "next_p90",
+]
+FINAL_WEEK = 18
+
 MIN_PLAYERS = 300  # a real build has ~600; fewer means a broken data pull
+MIN_NEXT_WEEK_PLAYERS = 200  # well under MIN_PLAYERS: six teams can be on bye
 
 
 def projection_problems(
@@ -45,4 +58,30 @@ def projection_problems(
         seasons = sorted(df["season"].unique().tolist())
         if seasons != [season]:
             problems.append(f"season is {seasons}, expected {season}")
+    return problems + _next_week_problems(df, expected_week)
+
+
+def _next_week_problems(df: pd.DataFrame, expected_week: int) -> list[str]:
+    missing = [c for c in NEXT_WEEK_COLUMNS if c not in df.columns]
+    if missing:
+        return [f"missing weekly columns {missing}"]
+    if expected_week >= FINAL_WEEK:
+        return []
+    problems = []
+    wrong = int((~df["next_week"].eq(expected_week + 1).fillna(False).astype(bool)).sum())
+    if wrong:
+        problems.append(f"{wrong} rows have next_week other than {expected_week + 1}")
+    playing = df[~df["next_bye"].fillna(False).astype(bool)]
+    for column in ("next_p10", "next_p50", "next_p90"):
+        nulls = int(playing[column].isna().sum())
+        if nulls:
+            problems.append(f"{nulls} non-bye rows have null {column}")
+    crossed = (df["next_p10"] > df["next_p50"]) | (df["next_p50"] > df["next_p90"])
+    if crossed.sum():
+        problems.append(f"{int(crossed.sum())} rows violate next_p10 <= next_p50 <= next_p90")
+    projected = int(playing["next_p50"].notna().sum())
+    if projected < MIN_NEXT_WEEK_PLAYERS:
+        problems.append(
+            f"only {projected} weekly projections, expected at least {MIN_NEXT_WEEK_PLAYERS}"
+        )
     return problems

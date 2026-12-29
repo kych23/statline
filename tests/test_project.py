@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 
 from statline.model.evaluate import Predictor
-from statline.model.project import project
-from statline.model.schema import OUTPUT_COLUMNS
+from statline.model.project import project, project_next_week
+from statline.model.schema import NEXT_WEEK_COLUMNS, OUTPUT_COLUMNS
 
 
 def mean_method(train: pd.DataFrame) -> Predictor:
@@ -88,8 +88,75 @@ def test_run_projections_builds_a_table_reaching_the_live_week(
         return late_table()
 
     monkeypatch.setattr(build, "feature_table", fake_feature_table)
-    monkeypatch.setattr(build, "project", lambda table, season, week: table)
+    monkeypatch.setattr(build, "project", lambda table, season, week: table.iloc[::-1])
+    monkeypatch.setattr(
+        build,
+        "project_next_week",
+        lambda table, season, week: table[["player_id"]].assign(next_week=week + 1),
+    )
     monkeypatch.setattr(build, "status_tables", lambda season: (pd.DataFrame(), pd.DataFrame()))
     monkeypatch.setattr(build, "attach_status", lambda projections, roster, injuries: projections)
     build.run_projections(2026, 16, tmp_path / "out.parquet")
-    assert requested == [16]
+    build.run_projections(2026, 18, tmp_path / "late.parquet")
+    assert requested == [17, 18]
+    written = pd.read_parquet(tmp_path / "out.parquet")
+    assert written["player_id"].tolist() == ["e", "d", "c", "b", "a"]
+    assert written["next_week"].tolist() == [17] * 5
+
+
+def weekly_table() -> pd.DataFrame:
+    """a, b: past seasons; c plays at home, d away, e is on bye; f is a later season."""
+    return pd.DataFrame(
+        {
+            "player_id": ["a", "b", "c", "d", "e", "f"],
+            "season": [2024, 2025, 2026, 2026, 2026, 2027],
+            "as_of_week": [16, 17, 9, 9, 9, 9],
+            "next_week": [17, 18, 10, 10, 10, 10],
+            "next_ppr": [10.0, 20.0, float("nan"), float("nan"), float("nan"), 99.0],
+            "next_bye": [False, False, False, False, True, False],
+            "next_opponent": ["GB", "GB", "NO", "DET", None, "GB"],
+            "next_home": [1.0, 0.0, 1.0, 0.0, float("nan"), 1.0],
+        }
+    )
+
+
+def next_mean(seen: list[pd.DataFrame]):
+    def method(train: pd.DataFrame) -> Predictor:
+        seen.append(train)
+        mean = train["next_ppr"].mean()
+        return lambda test: pd.DataFrame(
+            {"p10": mean - 1, "p50": mean, "p90": mean + 1}, index=test.index
+        )
+
+    return method
+
+
+def test_project_next_week_trains_on_past_seasons_and_marks_byes(tmp_path: Path) -> None:
+    seen: list[pd.DataFrame] = []
+    out = project_next_week(weekly_table(), 2026, 9, method=next_mean(seen))
+    assert seen[0]["player_id"].tolist() == ["a", "b"]  # weeks after 14 are kept
+    assert list(out.columns) == ["player_id", *NEXT_WEEK_COLUMNS]
+    out.to_parquet(tmp_path / "w.parquet", index=False)
+    written = pd.read_parquet(tmp_path / "w.parquet")
+    rows = written.set_index("player_id")
+    assert written["player_id"].tolist() == ["c", "d", "e"]
+    assert rows["next_week"].tolist() == [10, 10, 10]
+    assert rows["next_bye"].tolist() == [False, False, True]
+    assert written["next_opponent"].tolist()[:2] == ["NO", "DET"]
+    assert written["next_home"].tolist()[:2] == [True, False]
+    assert written["next_p50"].tolist()[:2] == [15.0, 15.0]
+    empty = ["next_opponent", "next_home", "next_p10", "next_p50", "next_p90"]
+    assert written[empty].iloc[2].isna().all()
+
+
+def test_project_next_week_is_all_null_after_the_season(tmp_path: Path) -> None:
+    table = weekly_table().assign(next_bye=True)
+
+    def never(train: pd.DataFrame) -> Predictor:
+        raise AssertionError("no game left, so no model")
+
+    out = project_next_week(table, 2026, 9, method=never)
+    out.to_parquet(tmp_path / "w.parquet", index=False)
+    rows = pd.read_parquet(tmp_path / "w.parquet")
+    assert rows["player_id"].tolist() == ["c", "d", "e"]
+    assert rows[NEXT_WEEK_COLUMNS].isna().all().all()

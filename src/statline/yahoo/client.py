@@ -144,6 +144,12 @@ class YahooClient:
         _check_league_key(league_key)
         return await self.get(f"league/{league_key}/teams")
 
+    async def scoreboard(self, league_key: str, week: int) -> Any:
+        _check_league_key(league_key)
+        if not isinstance(week, int) or isinstance(week, bool) or not 1 <= week <= 25:
+            raise ValueError("week must be 1-25")
+        return await self.get(f"league/{league_key}/scoreboard;week={week}")
+
     async def roster(self, team_key: str) -> Any:
         _check_team_key(team_key)
         return await self.get(f"team/{team_key}/roster")

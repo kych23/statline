@@ -2,7 +2,7 @@
 registration. Projections are matched to Yahoo players by normalized name and position."""
 
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pandas as pd
 from fastmcp import FastMCP
@@ -14,7 +14,14 @@ from pydantic import Field
 from statline.data.adp import name_key
 from statline.server import auth
 from statline.server.data import ServerData
-from statline.server.tools import Position, analyst_notes, as_of, bad_request
+from statline.server.tools import (
+    WEEKLY_NOTE,
+    Position,
+    analyst_notes,
+    as_of,
+    bad_request,
+    weekly_fields,
+)
 from statline.yahoo.client import (
     TTLCache,
     YahooAuthError,
@@ -29,6 +36,7 @@ from statline.yahoo.parse import (
     parse_leagues,
     parse_my_team,
     parse_players,
+    parse_scoreboard,
     parse_settings,
     parse_standings,
 )
@@ -53,6 +61,12 @@ WAIVER_NOTE = (
     "not the bench; it matters only if it beats that starter or covers an upcoming bye "
     "or injury."
 )
+MATCHUP_NOTE = (
+    "points and projected_points are Yahoo's weekly fantasy points in this league's own "
+    "scoring, not Statline's rest-of-season PPR per-game projections; status preevent means "
+    "not started, midevent in progress, postevent final; is_mine marks the user's matchup."
+)
+MAX_WEEK = 25
 
 
 class _Matcher:
@@ -81,6 +95,14 @@ def _projection_fields(row: Any | None) -> dict[str, Any]:
         "projection": {k: round(float(row[k]), 1) for k in ("p10", "p50", "p90")},
         "vor": round(float(row["vor"]), 1),
     }
+
+
+def _current_weekly(row: Any | None, current_week: int | None) -> dict[str, Any] | None:
+    weekly = weekly_fields(row)
+    # Yahoo advances the week before Statline refreshes; last week's numbers are not current.
+    if weekly is None or current_week not in (None, weekly["week"]):
+        return None
+    return weekly
 
 
 def _scoring(settings: dict[str, Any]) -> dict[str, Any]:
@@ -149,9 +171,13 @@ async def _my_league(
                     "ir_eligible": p["ir_eligible"],
                     "selected_position": p["selected_position"],
                     **_projection_fields(row),
+                    "weekly": _current_weekly(row, settings["current_week"]),
                 }
             )
     ir_used = sum(1 for p in roster if p["selected_position"] == "IR")
+    notes = [*analyst_notes(data.league), LIVE_STATUS_NOTE]
+    if any(p["weekly"] for p in roster):
+        notes.append(WEEKLY_NOTE)
     return {
         "league_key": key,
         **_scoring(settings),
@@ -162,7 +188,7 @@ async def _my_league(
         "my_team": team,
         "roster": roster,
         "as_of": as_of(data),
-        "analyst_notes": [*analyst_notes(data.league), LIVE_STATUS_NOTE],
+        "analyst_notes": notes,
         "attribution": ATTRIBUTION,
     }
 
@@ -226,6 +252,61 @@ async def _free_agents(
     }
 
 
+async def league_matchups(
+    client: YahooClient, league_key: str, week: int | Literal["all"] | None = None
+) -> dict[str, Any]:
+    if not LEAGUE_KEY_RE.fullmatch(league_key):
+        return bad_request("invalid league_key")
+    valid_int = isinstance(week, int) and not isinstance(week, bool) and 1 <= week <= MAX_WEEK
+    if not (week is None or week == "all" or valid_int):
+        return bad_request(f"week must be 'all' or between 1 and {MAX_WEEK}")
+    return await _guarded(lambda: _league_matchups(client, league_key, week))
+
+
+async def _league_matchups(
+    client: YahooClient, league_key: str, week: int | Literal["all"] | None
+) -> dict[str, Any]:
+    settings = parse_settings(await client.settings(league_key))
+    current = settings["current_week"]
+    start = settings["start_week"] or 1
+    end = settings["end_week"] or current
+    if week is None:
+        if current is None:
+            return bad_request("current week unavailable; pass week")
+        weeks = [current]
+    elif week == "all":
+        if end is None:
+            return bad_request("season length unavailable; pass a week")
+        weeks = list(range(start, end + 1))
+    elif end is not None and not start <= week <= end:
+        return bad_request(f"week must be between {start} and {end}")
+    else:
+        weeks = [week]
+
+    team = parse_my_team(await client.teams(league_key))
+    my_key = team["team_key"] if team and TEAM_KEY_RE.fullmatch(team["team_key"]) else None
+    if team is not None and my_key is None:
+        team = None
+    matchups: list[dict[str, Any]] = []
+    for w in weeks:  # sequential: concurrent fetches raise Yahoo's throttle risk
+        for m in parse_scoreboard(await client.scoreboard(league_key, w)):
+            is_mine = my_key is not None and any(t["team_key"] == my_key for t in m["teams"])
+            matchups.append({**m, "is_mine": is_mine})
+    return {
+        "league_key": league_key,
+        "current_week": current,
+        "season_weeks": {
+            "start": settings["start_week"],
+            "end": settings["end_week"],
+            "playoff_start": settings["playoff_start_week"],
+        },
+        "my_team": team,
+        "matchups": matchups,
+        "analyst_notes": [MATCHUP_NOTE],
+        "attribution": ATTRIBUTION,
+    }
+
+
 def register_league(
     server: FastMCP,
     data: ServerData,
@@ -260,8 +341,11 @@ def register_league(
     ) -> dict[str, Any]:
         """Call first for any question about the user's own team (start/sit, waivers, trades).
         Your Yahoo fantasy league: scoring, standings and your roster. Each rostered player
-        carries a projection (p10/p50/p90: rest-of-season average PPR points per game, not
-        weekly scores) and vor (value over replacement, same unit); null if unprojected.
+        carries a `projection` (p10/p50/p90: rest-of-season average PPR points per game;
+        `projection` numbers are not weekly scores) and vor (value over replacement, same
+        unit); null if unprojected. Each player also carries `weekly`, the coming week's
+        projection with a real p10/p90 floor and ceiling, opponent and bye; use it for
+        start/sit. It is null if unavailable or not yet refreshed for current_week.
         bye_week vs current_week tells whether a player is on bye; ir_eligible is Yahoo's own
         IR eligibility for this league; ir_slots counts IR spots total and used. Follow the
         analyst_notes in the response when answering."""
@@ -294,6 +378,29 @@ def register_league(
         if (ctx := client_for()) is None:
             return login_required
         return await free_agents(data, ctx[0], league_key, position, top_n)
+
+    @server.tool(
+        name="league_matchups",
+        title="Yahoo league matchups",
+        annotations={"read_only_hint": True},
+    )
+    async def league_matchups_tool(
+        league_key: Annotated[str, Field(description="Yahoo league key such as '461.l.12345'")],
+        week: Annotated[
+            int | Literal["all"] | None,
+            Field(
+                description="Week number; omit for the current week; 'all' for every week of "
+                "the season"
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Weekly head-to-head matchups in your Yahoo league for one week or the whole season:
+        team points, Yahoo projected points, status, winner and playoff flags. is_mine marks
+        your matchup. The full season makes one Yahoo request per week. Follow the
+        analyst_notes in the response when answering."""
+        if (ctx := client_for()) is None:
+            return login_required
+        return await league_matchups(ctx[0], league_key, week)
 
     @server.tool(
         name="delete_my_data",

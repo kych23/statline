@@ -102,3 +102,20 @@ def make_projections() -> Callable[[], pd.DataFrame]:
 def data(league_path: Path) -> ServerData:
     league = load_league(league_path)
     return ServerData(add_vor(_projections(), league), league, 2026, 9, "2026-11-01")
+
+
+@pytest.fixture
+def weekly_data(data: ServerData) -> ServerData:
+    """`data` with week-10 columns: Allen at home, Jackson away, Gibbs on bye."""
+    n = len(ROWS)
+    opponents = pd.Series(["NO", "NO", None, *["NO"] * (n - 3)], dtype=object)
+    table = data.projections.assign(
+        next_week=pd.array([10] * n, dtype="Int64"),
+        next_opponent=opponents,
+        next_home=pd.array([True, False, None, *[True] * (n - 3)], dtype="boolean"),
+        next_bye=pd.array([False, False, True, *[False] * (n - 3)], dtype="boolean"),
+        next_p10=pd.array([12.04, 11.0, None, *[5.0] * (n - 3)], dtype="Float64"),
+        next_p50=pd.array([21.26, 18.0, None, *[11.0] * (n - 3)], dtype="Float64"),
+        next_p90=pd.array([29.96, 27.0, None, *[19.0] * (n - 3)], dtype="Float64"),
+    )
+    return ServerData(table, data.league, 2026, 9, "2026-11-01")

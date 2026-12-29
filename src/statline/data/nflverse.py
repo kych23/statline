@@ -18,6 +18,7 @@ WEEKLY_COLUMNS = {
     "player_display_name": "name",
     "position": "position",
     "team": "team",
+    "opponent_team": "opponent",
     "season": "season",
     "week": "week",
     "fantasy_points_ppr": "ppr_points",
@@ -45,6 +46,21 @@ ROSTER_COLUMNS = {
     "birth_date": "birth_date",
     "rookie_year": "rookie_year",
 }
+
+SCHEDULE_COLUMNS = [
+    "season",
+    "week",
+    "home_team",
+    "away_team",
+    "spread_line",
+    "total_line",
+    "home_rest",
+    "away_rest",
+    "roof",
+]
+
+# schedules keep a relocated team's old code; player stats use the current one
+SCHEDULE_TEAM_CODES = {"OAK": "LV", "SD": "LAC"}
 
 ROSTER_STATUS_COLUMNS = {
     "gsis_id": "player_id",
@@ -78,6 +94,14 @@ def clean_rosters(raw: pd.DataFrame) -> pd.DataFrame:
     return df.drop_duplicates(["player_id", "season"]).reset_index(drop=True)
 
 
+def clean_schedules(raw: pd.DataFrame) -> pd.DataFrame:
+    df = raw[raw["game_type"] == "REG"]
+    teams = ["home_team", "away_team"]
+    df = df[SCHEDULE_COLUMNS].reset_index(drop=True)
+    df[teams] = df[teams].replace(SCHEDULE_TEAM_CODES)
+    return df
+
+
 def clean_roster_status(raw: pd.DataFrame) -> pd.DataFrame:
     """Regular-season weekly roster status per player; rows without an nflverse ID are dropped."""
     df = raw[(raw["game_type"] == "REG") & raw["gsis_id"].notna() & (raw["gsis_id"] != "")]
@@ -94,17 +118,22 @@ def clean_injuries(raw: pd.DataFrame) -> pd.DataFrame:
 
 def load_weekly(seasons: Iterable[int], *, refresh: bool = False) -> pd.DataFrame:
     fetch = lambda s: nfl.load_player_stats(seasons=[s], summary_level="week").to_pandas()  # noqa: E731
-    return _load("weekly", seasons, fetch, clean_weekly, refresh)
+    return _load("weekly", seasons, fetch, clean_weekly, refresh, WEEKLY_COLUMNS.values())
 
 
 def load_snaps(seasons: Iterable[int], *, refresh: bool = False) -> pd.DataFrame:
     fetch = lambda s: nfl.load_snap_counts(seasons=[s]).to_pandas()  # noqa: E731
-    return _load("snaps", seasons, fetch, clean_snaps, refresh)
+    return _load("snaps", seasons, fetch, clean_snaps, refresh, SNAP_COLUMNS.values())
 
 
 def load_rosters(seasons: Iterable[int], *, refresh: bool = False) -> pd.DataFrame:
     fetch = lambda s: nfl.load_rosters(seasons=[s]).to_pandas()  # noqa: E731
-    return _load("rosters", seasons, fetch, clean_rosters, refresh)
+    return _load("rosters", seasons, fetch, clean_rosters, refresh, ROSTER_COLUMNS.values())
+
+
+def load_schedules(seasons: Iterable[int], *, refresh: bool = False) -> pd.DataFrame:
+    fetch = lambda s: nfl.load_schedules([s]).to_pandas()  # noqa: E731
+    return _load("schedules", seasons, fetch, clean_schedules, refresh, SCHEDULE_COLUMNS)
 
 
 def load_roster_status(season: int) -> pd.DataFrame:
@@ -139,13 +168,18 @@ def _load(
     fetch: Callable[[int], pd.DataFrame],
     clean: Callable[[pd.DataFrame], pd.DataFrame],
     refresh: bool,
+    expected: Iterable[str],
 ) -> pd.DataFrame:
     """Cache per season so a new week only re-downloads the current season (refresh=True)."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    columns = set(expected)
     frames = []
     for season in seasons:
         path = CACHE_DIR / f"{name}_{season}.parquet"
-        if refresh or not path.exists():
+        cached = None if refresh or not path.exists() else pd.read_parquet(path)
+        # a cache written before a column was added would silently yield nulls
+        if cached is None or not columns <= set(cached.columns):
             clean(fetch(season)).to_parquet(path, index=False)
-        frames.append(pd.read_parquet(path))
+            cached = pd.read_parquet(path)
+        frames.append(cached)
     return pd.concat(frames, ignore_index=True)

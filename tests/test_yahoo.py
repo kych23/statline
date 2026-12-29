@@ -21,6 +21,7 @@ from statline.yahoo.parse import (
     parse_leagues,
     parse_my_team,
     parse_players,
+    parse_scoreboard,
     parse_settings,
     parse_standings,
 )
@@ -166,6 +167,53 @@ def test_settings_current_week() -> None:
     assert parse_settings({"league": [{"current_week": "x"}]})["current_week"] is None
 
 
+def test_settings_season_weeks() -> None:
+    for name in ("settings_full.json", "settings_half.json"):
+        out = parse_settings(fx(name))
+        assert (out["start_week"], out["end_week"], out["playoff_start_week"]) == (1, 17, 15)
+    bare = parse_settings(settings_payload((11, "1")))
+    assert (bare["start_week"], bare["end_week"], bare["playoff_start_week"]) == (None,) * 3
+    tolerant = {"league": [{"settings": [{"start_week": 2, "end_week": "x"}]}]}
+    assert parse_settings(tolerant)["start_week"] == 2
+    assert parse_settings(tolerant)["end_week"] is None
+
+
+def test_parse_scoreboard() -> None:
+    mine, tied = parse_scoreboard(fx("scoreboard.json"))
+    assert (mine["week"], mine["status"]) == (3, "postevent")
+    assert (mine["is_playoffs"], mine["is_consolation"], mine["is_tied"]) == (False,) * 3
+    assert mine["winner_team_key"] == "461.l.12345.t.1"
+    assert [t["team_key"] for t in mine["teams"]] == ["461.l.12345.t.1", "461.l.12345.t.2"]
+    assert mine["teams"][1] == {
+        "team_key": "461.l.12345.t.2",
+        "name": "Bravo",
+        "points": 98.1,
+        "projected_points": 101.0,
+    }
+    assert tied["is_tied"] is True and tied["winner_team_key"] is None
+    assert [t["points"] for t in tied["teams"]] == [104.5, 104.5]
+
+
+def test_parse_scoreboard_tolerates_missing_fields() -> None:
+    payload = {
+        "matchup": {
+            "is_playoffs": 1,
+            "is_consolation": True,
+            "0": {
+                "teams": {
+                    "0": {"team": [[{"name": "no key"}]]},
+                    "1": {"team": [[{"team_key": "k"}]]},
+                }
+            },
+        }
+    }
+    (m,) = parse_scoreboard(payload)
+    assert (m["week"], m["status"], m["winner_team_key"]) == (None, None, None)
+    assert m["is_playoffs"] is True and m["is_consolation"] is True
+    assert m["teams"] == [{"team_key": "k", "name": None, "points": None, "projected_points": None}]
+    assert parse_scoreboard({}) == []
+
+
 @pytest.mark.parametrize("bad", ["461.l.123\n", "461.l.123/../x", "", "461.l.", "461.l.1.t.2"])
 def test_league_key_rejects_malformed(bad: str) -> None:
     assert LEAGUE_KEY_RE.fullmatch(bad) is None
@@ -241,11 +289,13 @@ async def test_method_urls() -> None:
     client = make_client(handler, TTLCache(0))
     await client.leagues()
     await client.roster("461.l.1.t.2")
+    await client.scoreboard("461.l.1", 3)
     await client.free_agents("461.l.1", position="WR", count=10)
     await client.free_agents("461.l.1")
     assert paths == [
         "/fantasy/v2/users;use_login=1/games;game_keys=nfl/leagues",
         "/fantasy/v2/team/461.l.1.t.2/roster",
+        "/fantasy/v2/league/461.l.1/scoreboard;week=3",
         "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;count=10;position=WR",
         "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;count=25",
     ]
@@ -301,6 +351,10 @@ async def test_bad_key_raises_before_any_request() -> None:
         client.standings("461.l.123/../x"),
         client.teams("bad"),
         client.roster("461.l.123"),
+        client.scoreboard("461.l.123\n", 1),
+        client.scoreboard("461.l.1", 0),
+        client.scoreboard("461.l.1", 26),
+        client.scoreboard("461.l.1", True),
         client.free_agents("461.l.1", position="WR/../x"),
         client.free_agents("461.l.1", count=0),
     ):

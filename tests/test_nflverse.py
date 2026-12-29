@@ -1,8 +1,14 @@
-import pandas as pd
+from pathlib import Path
 
+import pandas as pd
+import pytest
+
+from statline.data import nflverse
 from statline.data.nflverse import (
+    SCHEDULE_COLUMNS,
     WEEKLY_COLUMNS,
     clean_rosters,
+    clean_schedules,
     clean_snaps,
     clean_weekly,
     completed_weeks,
@@ -68,6 +74,34 @@ def test_clean_rosters_drops_missing_ids_and_duplicates() -> None:
     )
     out = clean_rosters(raw)
     assert out["player_id"].tolist() == ["00-1"]
+
+
+def test_clean_schedules_keeps_regular_season_and_listed_columns() -> None:
+    raw = pd.DataFrame({c: [1, 2] for c in SCHEDULE_COLUMNS})
+    raw["game_type"] = ["REG", "WC"]
+    raw["stadium"] = ["x", "y"]
+    raw["home_team"], raw["away_team"] = ["OAK", "DET"], ["SD", "GB"]
+    out = clean_schedules(raw)
+    assert list(out.columns) == SCHEDULE_COLUMNS
+    assert out["week"].tolist() == [1]
+    assert (out.loc[0, "home_team"], out.loc[0, "away_team"]) == ("LV", "LAC")
+
+
+def test_load_refetches_a_cache_missing_a_column_and_reuses_a_complete_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(nflverse, "CACHE_DIR", tmp_path)
+    pd.DataFrame({"a": [1]}).to_parquet(tmp_path / "t_2025.parquet", index=False)
+    fetched: list[int] = []
+
+    def fetch(season: int) -> pd.DataFrame:
+        fetched.append(season)
+        return pd.DataFrame({"a": [1], "b": [2]})
+
+    for _ in range(2):
+        out = nflverse._load("t", [2025], fetch, lambda df: df, False, ["a", "b"])
+        assert out["b"].tolist() == [2]
+    assert fetched == [2025]
 
 
 def schedule(*games: tuple[str, int, bool]) -> pd.DataFrame:
