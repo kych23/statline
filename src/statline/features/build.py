@@ -56,8 +56,8 @@ def _season_rows(games: pd.DataFrame, rosters: pd.DataFrame, season: int, t: int
     prev = games[games["season"] == season - 1]
 
     players = pd.Index(past["player_id"].unique()).union(prev["player_id"].unique())
-    if t > 0:  # mid-season, a player still has to be on the field this season to project
-        players = players.intersection(this["player_id"].unique())
+    if t > 0:  # mid-season, only players who have played by week t, as the live build sees it
+        players = players.intersection(past["player_id"].unique())
     out = pd.DataFrame(index=players.rename("player_id"))
 
     latest = pd.concat([prev, past]).sort_values(["season", "week"]).groupby("player_id").last()

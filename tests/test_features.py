@@ -81,6 +81,25 @@ def test_rookie_has_no_preseason_row_and_inactive_veteran_drops_midseason() -> N
     assert ("b", 0) not in keys and ("b", 1) in keys
 
 
+def test_midseason_rows_select_only_players_seen_by_week_t() -> None:
+    """A veteran out through week t who returns later must not get an as-of-t row:
+    the live build cannot see the return, so training must not either."""
+    games = pd.DataFrame(
+        [
+            game("a", 2023, 1, 10.0),
+            game("a", 2024, 4, 12.0),  # a: misses weeks 1-3, returns in week 4
+            # b keeps each week's table non-empty, as in real data; column assignment on
+            # an empty frame adopts the assigned Series' index and would re-add a.
+            *(game("b", 2024, w, 5.0) for w in range(1, 5)),
+        ]
+    )
+    table = build_features(games, ROSTERS, seasons=[2024], max_week=4)
+    keys = set(zip(table.player_id, table.as_of_week, strict=True))
+    assert ("a", 0) in keys
+    assert not {("a", t) for t in (1, 2, 3)} & keys
+    assert ("a", 4) in keys
+
+
 def test_features_never_see_the_future() -> None:
     """Scramble every stat after week t (and every later season); as-of-t features
     must not change. Only the target may."""
