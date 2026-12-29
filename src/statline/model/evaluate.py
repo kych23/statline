@@ -13,6 +13,7 @@ Predictor = Callable[[pd.DataFrame], pd.DataFrame]
 Method = Callable[[pd.DataFrame], Predictor]
 
 MIN_ROS_GAMES = 2
+ROS_MAX_WEEK = 14  # last as-of week the ROS model trains on
 BUCKETS = {"t 0-4": (0, 4), "t 5-9": (5, 9), "t 10-14": (10, 14)}
 BLEND_K_GRID = np.arange(0.5, 16.5, 0.5)
 CONTEXT_COLUMNS = ["season", "as_of_week", "ros_ppg", "prev_ppg", "std_ppg", "games_so_far"]
