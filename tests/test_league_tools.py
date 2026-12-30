@@ -12,10 +12,12 @@ from statline.server.league import (
     ATTRIBUTION,
     LIVE_STATUS_NOTE,
     MATCHUP_NOTE,
+    TRADE_NOTE,
     WAIVER_NOTE,
     free_agents,
     league_matchups,
     my_league,
+    team_roster,
 )
 from statline.server.tools import WEEKLY_NOTE
 from statline.yahoo.client import TTLCache, YahooClient
@@ -250,7 +252,45 @@ async def test_free_agent_position_disambiguates_shared_name(data: ServerData) -
 async def test_free_agents_passes_position_filter(data: ServerData) -> None:
     client, calls = make_client()
     await free_agents(data, client, KEY, "WR", 5)
-    assert any("position=WR" in c and "count=50" in c for c in calls)
+    assert any("position=WR" in c and "start=0;count=25" in c for c in calls)
+    assert calls[-1].endswith("/percent_owned")
+
+
+def paged(*pages: list[tuple[str, str, float, str | None]]) -> Handler:
+    def handler(path: str) -> httpx2.Response | None:
+        if "/players" not in path:
+            return None
+        start = int(path.split(";start=")[1].split(";")[0])
+        return players_payload(pages[start // 25])
+
+    return handler
+
+
+def fillers(n: int) -> list[tuple[str, str, float, str | None]]:
+    return [(f"Nobody {i}", "WR", 1.0, None) for i in range(n)]
+
+
+@pytest.mark.anyio
+async def test_free_agents_uses_both_pages(data: ServerData) -> None:
+    vor = data.projections.set_index("name")["vor"]
+    worse, better = sorted(["Josh Jacobs", "Brock Bowers"], key=lambda n: vor[n])
+    positions = {"Josh Jacobs": "RB", "Brock Bowers": "TE"}
+    first = [(worse, positions[worse], 50.0, None), *fillers(24)]
+    second = [(better, positions[better], 5.0, None), *fillers(24)]
+    client, calls = make_client(paged(first, second))
+    out = await free_agents(data, client, KEY, None, 25)
+    assert [p["name"] for p in out["free_agents"]] == [better, worse]
+    assert out["unprojected"] == 48
+    requested = [c for c in calls if "/players" in c]
+    assert [c.split(";start=")[1].split(";")[0] for c in requested] == ["0", "25"]
+
+
+@pytest.mark.anyio
+async def test_free_agents_stops_after_a_short_page(data: ServerData) -> None:
+    client, calls = make_client(paged(fillers(24)))
+    out = await free_agents(data, client, KEY, None, 5)
+    assert out["unprojected"] == 24
+    assert len([c for c in calls if "/players" in c]) == 1
 
 
 @pytest.mark.anyio
@@ -434,3 +474,70 @@ async def test_free_agents_have_no_weekly(weekly_data: ServerData) -> None:
     out = await free_agents(weekly_data, client, KEY)
     assert "weekly" not in out["free_agents"][0]
     assert WEEKLY_NOTE not in out["analyst_notes"]
+
+
+OTHER_TEAM = f"{KEY}.t.2"
+
+
+def other_roster(path: str) -> httpx2.Response | None:
+    if not path.endswith("/roster"):
+        return None
+    text = (FIXTURES / "roster.json").read_text()
+    text = text.replace(f"{KEY}.t.1", OTHER_TEAM).replace("Kyle Island", "Bravo")
+    return httpx2.Response(200, text=text)
+
+
+@pytest.mark.anyio
+async def test_team_roster_reads_another_team_in_two_requests(data: ServerData) -> None:
+    client, calls = make_client(other_roster)
+    out = await team_roster(data, client, OTHER_TEAM)
+    assert calls == [f"league/{KEY}/settings", f"team/{OTHER_TEAM}/roster"]
+    assert out["league_key"] == KEY
+    assert out["team"] == {"team_key": OTHER_TEAM, "name": "Bravo"}
+    assert out["scoring"] == {"ppr": "full", "reception_points": 1.0}
+    assert out["current_week"] == 10
+    allen, nobody = out["roster"]
+    assert allen["projection"] == {"p10": 16.0, "p50": 20.0, "p90": 24.0}
+    assert allen["weekly"] is None
+    assert nobody["projection"] is None and nobody["weekly"] is None
+    assert out["as_of"] == {"season": 2026, "week": 9, "data_date": "2026-11-01"}
+    assert {LIVE_STATUS_NOTE, TRADE_NOTE} <= set(out["analyst_notes"])
+    assert WEEKLY_NOTE not in out["analyst_notes"]
+    assert out["attribution"] == ATTRIBUTION
+    no_adp(out)
+
+
+@pytest.mark.anyio
+async def test_team_roster_matches_my_league_entries(weekly_data: ServerData) -> None:
+    client, _ = make_client()
+    mine = await my_league(weekly_data, client, KEY)
+    out = await team_roster(weekly_data, client, f"{KEY}.t.1")
+    assert out["roster"] == mine["roster"]
+    assert out["roster"][0]["weekly"]["p50"] == 21.3
+    assert out["analyst_notes"] == [*mine["analyst_notes"], TRADE_NOTE]
+    assert WEEKLY_NOTE in out["analyst_notes"]
+    json.dumps(out)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [KEY, f"{KEY}.t.x", f"{KEY}.t.2\n", "../x"])
+async def test_bad_team_key_makes_no_http_call(data: ServerData, bad: str) -> None:
+    client, calls = make_client()
+    out = await team_roster(data, client, bad)
+    assert out["error"] == "bad_request" and calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (httpx2.Response(401), "yahoo_reauthorize"),
+        (httpx2.Response(999), "yahoo_throttled"),
+        (httpx2.Response(200, text="<html>maintenance</html>"), "yahoo_unavailable"),
+    ],
+)
+async def test_team_roster_yahoo_errors_are_mapped(
+    data: ServerData, response: httpx2.Response, error: str
+) -> None:
+    client, _ = make_client(lambda path: response)
+    assert (await team_roster(data, client, OTHER_TEAM))["error"] == error

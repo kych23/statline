@@ -15,6 +15,8 @@ from statline.yahoo.parse import LEAGUE_KEY_RE, TEAM_KEY_RE
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://fantasysports.yahooapis.com/fantasy/v2"
+# Yahoo returns at most 25 players per request whatever `count` says.
+PLAYERS_PAGE = 25
 
 
 class YahooError(Exception):
@@ -155,13 +157,14 @@ class YahooClient:
         return await self.get(f"team/{team_key}/roster")
 
     async def free_agents(
-        self, league_key: str, position: str | None = None, count: int = 25
+        self, league_key: str, position: str | None = None, start: int = 0
     ) -> Any:
         _check_league_key(league_key)
         if position is not None and not position.isalnum():
             raise ValueError("invalid position")
-        if not 1 <= count <= 100:
-            raise ValueError("count must be 1-100")
+        if not isinstance(start, int) or isinstance(start, bool) or start < 0:
+            raise ValueError("start must be a non-negative integer")
         filters = f";position={position}" if position else ""
-        resource = f"league/{league_key}/players;status=A;sort=AR;count={count}{filters}"
-        return await self.get(resource)
+        page = f"start={start};count={PLAYERS_PAGE}{filters}"
+        resource = f"league/{league_key}/players;status=A;sort=AR;{page}"
+        return await self.get(f"{resource}/percent_owned")

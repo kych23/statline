@@ -43,6 +43,7 @@ It signs you in with Yahoo (read-only) and adds league tools on top of the three
 | `my_league` | Your leagues, scoring (flags non-PPR), standings, and your roster with projections, bye weeks, IR eligibility and IR slots used |
 | `free_agents` | The best available players in your league, ranked by VOR, with injury status, bye week and IR eligibility |
 | `league_matchups` | Weekly head-to-head matchups for one week or the whole season, with team points, Yahoo projected points, status, winner and playoff flags; your matchup is marked |
+| `team_roster` | Any team's roster in your league, with projections, weekly projections, bye weeks and IR eligibility, for scouting and trade ideas |
 | `delete_my_data` | Deletes your stored tokens and cached Yahoo data |
 
 Statline is an OAuth proxy between Claude and Yahoo: Claude receives Statline's own token and

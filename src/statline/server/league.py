@@ -23,6 +23,7 @@ from statline.server.tools import (
     weekly_fields,
 )
 from statline.yahoo.client import (
+    PLAYERS_PAGE,
     TTLCache,
     YahooAuthError,
     YahooClient,
@@ -39,6 +40,7 @@ from statline.yahoo.parse import (
     parse_scoreboard,
     parse_settings,
     parse_standings,
+    parse_team,
 )
 
 ATTRIBUTION = {
@@ -60,6 +62,11 @@ WAIVER_NOTE = (
     "judge a pickup against the user's weakest starter at that position (from my_league), "
     "not the bench; it matters only if it beats that starter or covers an upcoming bye "
     "or injury."
+)
+TRADE_NOTE = (
+    "for a trade, compare projection p50 for the players each side gives and gets, then "
+    "check that both teams improve a starting slot; an offer that only helps the user is "
+    "unlikely to be accepted."
 )
 MATCHUP_NOTE = (
     "points and projected_points are Yahoo's weekly fantasy points in this league's own "
@@ -129,6 +136,29 @@ async def _guarded(call: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, A
         return bad_request(str(exc))
 
 
+def _roster_entries(
+    data: ServerData, payload: Any, current_week: int | None
+) -> list[dict[str, Any]]:
+    matcher = _Matcher(data.projections)
+    roster: list[dict[str, Any]] = []
+    for p in parse_players(payload):
+        row = matcher.match(p["name"], p["position"])
+        roster.append(
+            {
+                "name": p["name"],
+                "position": p["position"],
+                "nfl_team": p["nfl_team"],
+                "status": p["status"],
+                "bye_week": p["bye_week"],
+                "ir_eligible": p["ir_eligible"],
+                "selected_position": p["selected_position"],
+                **_projection_fields(row),
+                "weekly": _current_weekly(row, current_week),
+            }
+        )
+    return roster
+
+
 async def my_league(
     data: ServerData, client: YahooClient, league_key: str | None
 ) -> dict[str, Any]:
@@ -158,22 +188,8 @@ async def _my_league(
         team = None
     roster: list[dict[str, Any]] = []
     if team is not None:
-        matcher = _Matcher(data.projections)
-        for p in parse_players(await client.roster(team["team_key"])):
-            row = matcher.match(p["name"], p["position"])
-            roster.append(
-                {
-                    "name": p["name"],
-                    "position": p["position"],
-                    "nfl_team": p["nfl_team"],
-                    "status": p["status"],
-                    "bye_week": p["bye_week"],
-                    "ir_eligible": p["ir_eligible"],
-                    "selected_position": p["selected_position"],
-                    **_projection_fields(row),
-                    "weekly": _current_weekly(row, settings["current_week"]),
-                }
-            )
+        players = await client.roster(team["team_key"])
+        roster = _roster_entries(data, players, settings["current_week"])
     ir_used = sum(1 for p in roster if p["selected_position"] == "IR")
     notes = [*analyst_notes(data.league), LIVE_STATUS_NOTE]
     if any(p["weekly"] for p in roster):
@@ -186,6 +202,33 @@ async def _my_league(
         "ir_slots": {"total": settings["roster_slots"].get("IR", 0), "used": ir_used},
         "standings": standings,
         "my_team": team,
+        "roster": roster,
+        "as_of": as_of(data),
+        "analyst_notes": notes,
+        "attribution": ATTRIBUTION,
+    }
+
+
+async def team_roster(data: ServerData, client: YahooClient, team_key: str) -> dict[str, Any]:
+    if not TEAM_KEY_RE.fullmatch(team_key):
+        return bad_request("invalid team_key")
+    return await _guarded(lambda: _team_roster(data, client, team_key))
+
+
+async def _team_roster(data: ServerData, client: YahooClient, team_key: str) -> dict[str, Any]:
+    league_key = team_key.partition(".t.")[0]
+    settings = parse_settings(await client.settings(league_key))
+    payload = await client.roster(team_key)
+    roster = _roster_entries(data, payload, settings["current_week"])
+    notes = [*analyst_notes(data.league), LIVE_STATUS_NOTE]
+    if any(p["weekly"] for p in roster):
+        notes.append(WEEKLY_NOTE)
+    notes.append(TRADE_NOTE)
+    return {
+        "league_key": league_key,
+        **_scoring(settings),
+        "current_week": settings["current_week"],
+        "team": parse_team(payload),
         "roster": roster,
         "as_of": as_of(data),
         "analyst_notes": notes,
@@ -213,9 +256,12 @@ async def _free_agents(
     data: ServerData, client: YahooClient, league_key: str, position: str | None, top_n: int
 ) -> dict[str, Any]:
     settings = parse_settings(await client.settings(league_key))
-    available = parse_players(
-        await client.free_agents(league_key, position, count=FREE_AGENT_FETCH)
-    )
+    available: list[dict[str, Any]] = []
+    for start in range(0, FREE_AGENT_FETCH, PLAYERS_PAGE):
+        page = parse_players(await client.free_agents(league_key, position, start=start))
+        available.extend(page)
+        if len(page) < PLAYERS_PAGE:
+            break
     matcher = _Matcher(data.projections)
     matched: list[tuple[float, dict[str, Any]]] = []
     for p in available:
@@ -370,7 +416,7 @@ def register_league(
         """Best available free agents in your Yahoo league, ranked by value over replacement
         (vor) computed from rest-of-season average PPR points per game projections (p10/p50/p90, a
         range for the average, not weekly scores). Draws
-        from Yahoo's 50 most-owned available players; 'unprojected' counts the ones skipped
+        from the first 50 available players in Yahoo's order; 'unprojected' counts the ones skipped
         for lacking a projection. bye_week vs current_week tells whether a player is on bye;
         ir_eligible is Yahoo's own IR eligibility for this league. Compare against the user's
         weakest starter from my_league. Follow the analyst_notes in the response when
@@ -401,6 +447,27 @@ def register_league(
         if (ctx := client_for()) is None:
             return login_required
         return await league_matchups(ctx[0], league_key, week)
+
+    @server.tool(
+        name="team_roster",
+        title="Any team's roster",
+        annotations={"read_only_hint": True},
+    )
+    async def team_roster_tool(
+        team_key: Annotated[
+            str,
+            Field(
+                description="Yahoo team key such as '461.l.12345.t.3', from my_league standings "
+                "or league_matchups"
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Any team's current roster in your Yahoo league, with the same projection, weekly,
+        bye_week and ir_eligible fields as my_league. Use it to scout an opponent or build
+        trade ideas. Follow the analyst_notes in the response when answering."""
+        if (ctx := client_for()) is None:
+            return login_required
+        return await team_roster(data, ctx[0], team_key)
 
     @server.tool(
         name="delete_my_data",

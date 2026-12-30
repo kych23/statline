@@ -28,6 +28,7 @@ League tools
 - If the user has more than one league and didn't name one, cover each briefly when the answer is short; otherwise ask which.
 - A player is on bye when bye_week equals current_week.
 - Waivers: compare free_agents p50 against the user's weakest starter at that position. A pickup matters only if it beats that starter or covers an upcoming bye or injury. Point out open IR slots (ir_slots) and IR-eligible players that would free a roster spot.
+- Trades and scouting: call team_roster with a team_key from my_league standings or league_matchups before suggesting a trade or sizing up an opponent. Never guess what another team has.
 - Projections are full PPR. In half or non-PPR leagues, downgrade high-volume pass catchers and say so.
 """.strip()  # noqa: E501
 
