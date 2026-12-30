@@ -24,6 +24,7 @@ from statline.yahoo.parse import (
     parse_scoreboard,
     parse_settings,
     parse_standings,
+    parse_team,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "yahoo"
@@ -114,6 +115,11 @@ def test_standings_sorted_by_rank_with_unranked_last() -> None:
 def test_my_team_uses_is_current_login() -> None:
     assert parse_my_team(fx("teams.json")) == {"team_key": "461.l.12345.t.1", "name": "Kyle Island"}
     assert parse_my_team({"teams": {}}) is None
+
+
+def test_team_from_roster_payload() -> None:
+    assert parse_team(fx("roster.json")) == {"team_key": "461.l.12345.t.1", "name": "Kyle Island"}
+    assert parse_team({"team": [[{"name": "no key"}]]}) is None
 
 
 def test_players_roster_and_free_agents() -> None:
@@ -290,14 +296,14 @@ async def test_method_urls() -> None:
     await client.leagues()
     await client.roster("461.l.1.t.2")
     await client.scoreboard("461.l.1", 3)
-    await client.free_agents("461.l.1", position="WR", count=10)
+    await client.free_agents("461.l.1", position="WR", start=25)
     await client.free_agents("461.l.1")
     assert paths == [
         "/fantasy/v2/users;use_login=1/games;game_keys=nfl/leagues",
         "/fantasy/v2/team/461.l.1.t.2/roster",
         "/fantasy/v2/league/461.l.1/scoreboard;week=3",
-        "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;count=10;position=WR",
-        "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;count=25",
+        "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;start=25;count=25;position=WR/percent_owned",
+        "/fantasy/v2/league/461.l.1/players;status=A;sort=AR;start=0;count=25/percent_owned",
     ]
 
 
@@ -356,7 +362,10 @@ async def test_bad_key_raises_before_any_request() -> None:
         client.scoreboard("461.l.1", 26),
         client.scoreboard("461.l.1", True),
         client.free_agents("461.l.1", position="WR/../x"),
-        client.free_agents("461.l.1", count=0),
+        client.free_agents("461.l.1", start=-1),
+        client.free_agents("461.l.1", start=True),
+        client.free_agents("461.l.1", start=1.5),  # pyright: ignore[reportArgumentType]
+        client.free_agents("461.l.1", start="0"),  # pyright: ignore[reportArgumentType]
     ):
         with pytest.raises(ValueError):
             await call

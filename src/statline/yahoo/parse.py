@@ -198,6 +198,14 @@ def parse_my_team(payload: Any) -> dict | None:
     return None
 
 
+def parse_team(payload: Any) -> dict | None:
+    """The team a team/{key}/roster payload belongs to."""
+    for team in iter_nodes(payload, "team"):
+        if "team_key" in team:
+            return {"team_key": str(team["team_key"]), "name": team.get("name")}
+    return None
+
+
 def parse_players(payload: Any) -> list[dict]:
     """Players from team/{key}/roster or league/{key}/players."""
     players = []

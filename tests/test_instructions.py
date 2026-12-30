@@ -31,8 +31,10 @@ def test_instructions_fit_word_budget(text: str) -> None:
 def test_league_tools_only_in_league_instructions() -> None:
     assert "my_league" not in BASE_INSTRUCTIONS
     assert "free_agents" not in BASE_INSTRUCTIONS
+    assert "team_roster" not in BASE_INSTRUCTIONS
     assert LEAGUE_INSTRUCTIONS.startswith(BASE_INSTRUCTIONS)
     assert "my_league" in LEAGUE_INSTRUCTIONS
+    assert "team_roster" in LEAGUE_INSTRUCTIONS
 
 
 def test_build_server_instructions_default_and_override(data: ServerData) -> None:
